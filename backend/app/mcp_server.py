@@ -5,7 +5,7 @@ read problems, edit the files of a private workspace copy, and render it through
 a per-browser "connector token" (POST /api/agents/connector); what the agent does is mirrored to that browser,
 which polls GET /api/agents/connector/events.
 
-LOCAL mode reuses the same server: a CLI agent (Codex / OpenCode / Gemini) gets a short-lived token bound to its
+LOCAL mode reuses the same server: a CLI agent plugin gets a short-lived token bound to its chat's workspace
 chat's workspace (`session_token`), so its run_problem renders go straight into that chat.
 
 Built on the official MCP Python SDK (mcp 2.x: MCPServer + StreamableHTTPSessionManager, stateless, JSON

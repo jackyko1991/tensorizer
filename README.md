@@ -46,7 +46,7 @@ The app has three tabs:
 Every problem can also be taken to a notebook: **Open in Colab** opens it in Google Colab (switch the runtime to GPU and the code uses it automatically), and **Download .ipynb** saves your current version, including edited code and parameters. The notebooks live in [notebooks/](notebooks) and are regenerated from the problem files by `pixi run build-assets` or `pixi run notebooks`.
 
 **Ask AI**: the tensor-face button at the bottom right opens the AI Assistant. Tensorizer builds no agent of its own; you bring one, three ways:
-- **Local**: *Search this computer* finds agent CLIs on the machine running the backend (Claude Code, the OpenAI Codex CLI, and experimental adapters for OpenCode and the Gemini CLI) and uses that machine's own login.
+- **Local**: *Search this computer* finds registered agent CLIs on the machine running the backend (Claude Code, Antigravity CLI, the OpenAI Codex CLI, and an experimental plugin for OpenCode) and uses that machine's own login.
 - **Cloud**: Tensorizer is also an MCP connector (`/mcp`, with a per-browser token), so any cloud agent that supports custom MCP connectors can open, edit and run problems here.
 - **API**: an Anthropic or OpenRouter key (or *Sign in with OpenRouter*), kept only in your browser tab.
 

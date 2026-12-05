@@ -498,7 +498,7 @@ function unreachable(): string {
 // --- Agent (AI Assistant: Local | Cloud | API) ------------------------------------------------------------------
 
 /** LOCAL: a coding-agent CLI on the backend's machine. API: Claude Code with the visitor's key for a provider. */
-export type LocalAgentId = "claude-code" | "codex" | "opencode" | "gemini";
+export type LocalAgentId = string;
 export type AgentId = LocalAgentId | "claude-api";
 export type AgentMode = "local" | "cloud" | "api";
 
@@ -520,6 +520,7 @@ export interface AgentStatus {
     providers?: AgentProvider[];
   }[];
   default: AgentId;
+  plugins?: string[];
   models: string[];
   workspace: boolean;
   /** Which modes this backend offers (LOCAL only on the user's own machine). */
@@ -544,6 +545,7 @@ export interface FoundAgent {
   logged_in: boolean | null;
   experimental: boolean;
   docs: string;
+  models?: string[];
 }
 
 export async function scanAgents(): Promise<FoundAgent[]> {
@@ -576,6 +578,8 @@ export type AgentEvent = (
   | { type: "problem"; entry: Problem }
   | { type: "run"; output: string | null; console: string; ok: boolean }
   | { type: "queued"; position: number }
+  | { type: "progress"; done: number; total: number; stage?: string }
+  | { type: "status"; text: string }
   | { type: "done"; cost_usd?: number | null }
   | { type: "error"; message: string; interrupted?: boolean }
 ) & { seq?: number };

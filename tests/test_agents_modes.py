@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 
 from backend.app import agent, mcp_server
 from backend.app import main as api
-from backend.app.agents import cli, codex, gemini, opencode, scan
+from backend.app.agents import antigravity, cli, codex, opencode, registry, scan
+from backend.app.agents.base import CliAgentPlugin, CliSpec, TurnContext
 
 MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 
@@ -33,7 +34,10 @@ def test_scan_returns_booleans_and_versions_only(monkeypatch, tmp_path):
     (tmp_path / "codex").mkdir()
     (tmp_path / "codex" / "auth.json").write_text(json.dumps({"token": secret}), encoding="utf-8")
     fake = str(tmp_path / "secret-dir" / "bin")
-    monkeypatch.setattr(scan.shutil, "which", lambda name: f"{fake}/{name}" if name in ("claude", "codex") else None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        scan.shutil, "which", lambda name: f"{fake}/{name}" if name in ("claude", "agy", "codex") else None
+    )
 
     class Done:
         stdout = f"codex-cli 0.98.1 (installed at {fake}, key {secret})\n"
@@ -44,17 +48,49 @@ def test_scan_returns_booleans_and_versions_only(monkeypatch, tmp_path):
     dumped = json.dumps(result)
     assert secret not in dumped and fake not in dumped and "secret-dir" not in dumped
     by_id = {a["id"]: a for a in result}
-    assert set(by_id) == {"claude-code", "codex", "opencode", "gemini"}
+    assert set(by_id) == {"claude-code", "antigravity", "codex", "opencode"}
     for a in result:
-        assert set(a) == {"id", "label", "installed", "version", "logged_in", "experimental", "docs"}
+        assert set(a) == {"id", "label", "installed", "version", "logged_in", "experimental", "docs", "models"}
         assert isinstance(a["installed"], bool) and isinstance(a["experimental"], bool)
         assert a["logged_in"] in (True, False, None)
+    assert by_id["claude-code"]["models"] and all(a["models"] for a in result)
+    assert by_id["antigravity"]["installed"] and by_id["antigravity"]["version"] == "0.98.1"
+    assert by_id["antigravity"]["logged_in"] is None and not by_id["antigravity"]["experimental"]
     assert by_id["codex"]["installed"] and by_id["codex"]["version"] == "0.98.1" and by_id["codex"]["logged_in"]
     assert by_id["claude-code"]["logged_in"] is True  # ANTHROPIC_API_KEY is set (its value is never read out)
-    assert not by_id["gemini"]["installed"] and by_id["gemini"]["logged_in"] is False
-    assert not by_id["codex"]["experimental"] and not by_id["claude-code"]["experimental"]
-    assert by_id["opencode"]["experimental"] and by_id["gemini"]["experimental"]
+    assert not by_id["opencode"]["installed"] and by_id["opencode"]["logged_in"] is False
+    assert not by_id["codex"]["experimental"] and by_id["opencode"]["experimental"]
+    assert not by_id["claude-code"]["experimental"] and not by_id["antigravity"]["experimental"]
     assert scan.executable("codex") == f"{fake}/codex"  # the path stays on the server
+
+    class CmdResult:
+        def __init__(self, returncode: int, stdout: str = "", stderr: str = ""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    monkeypatch.setattr(antigravity.subprocess, "run", lambda *a, **k: CmdResult(0, json.dumps({"status": "SUCCESS"})))
+    assert scan.logged_in("antigravity") is True
+    monkeypatch.setattr(antigravity.subprocess, "run", lambda *a, **k: CmdResult(1, stderr="not logged in"))
+    assert scan.logged_in("antigravity") is False
+    monkeypatch.setattr(antigravity.subprocess, "run", lambda *a, **k: CmdResult(0, stdout="not json"))
+    assert scan.logged_in("antigravity") is None
+    monkeypatch.setenv("GEMINI_API_KEY", "g-secret")
+    assert scan.logged_in("antigravity") is True
+
+    monkeypatch.setattr(
+        antigravity.subprocess,
+        "run",
+        lambda *a, **k: CmdResult(
+            0,
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n",
+        ),
+    )
+    assert antigravity.PLUGIN.list_models(f"{fake}/agy") == ["gemini-4-neon-high", "gemini-4-hydrogen-low"]
+    monkeypatch.setattr(antigravity.subprocess, "run", lambda *a, **k: CmdResult(1, stderr="failed"))
+    assert antigravity.PLUGIN.list_models(f"{fake}/agy") == list(antigravity.MODELS)
 
 
 def test_scan_route_only_on_a_local_backend(client, monkeypatch):
@@ -159,59 +195,101 @@ def test_opencode_events_map_to_the_panel_events():
     ]
 
 
-# Event shapes from packages/core/src/output/types.ts (gemini --output-format stream-json).
-GEMINI_SAMPLE = """
-{"type":"init","timestamp":"t","session_id":"g-1","model":"gemini-2.5-pro"}
-{"type":"message","timestamp":"t","role":"user","content":"hi"}
-{"type":"message","timestamp":"t","role":"assistant","content":"Let me ","delta":true}
-{"type":"message","timestamp":"t","role":"assistant","content":"look.","delta":true}
-{"type":"tool_use","timestamp":"t","tool_name":"read_file","tool_id":"r1","parameters":{"file_path":"main.py"}}
-{"type":"tool_result","timestamp":"t","tool_id":"r1","status":"success","output":"def run"}
-{"type":"tool_use","timestamp":"t","tool_name":"run_problem","tool_id":"r2","parameters":{}}
-{"type":"tool_result","timestamp":"t","tool_id":"r2","status":"error","error":{"type":"x","message":"failed"}}
-{"type":"message","timestamp":"t","role":"assistant","content":"Fixed.","delta":true}
-{"type":"error","timestamp":"t","severity":"warning","message":"loop detected"}
-{"type":"result","timestamp":"t","status":"success","stats":{"total_tokens":10}}
+ANTIGRAVITY_SAMPLE = """
+{"event":"init","conversation_id":"agy-1","init":{"model":"gemini-4-hydrogen-low","cwd":"/ws"}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/ws/main.py"}}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/ws/main.py"},"output":"1 lines, 10 bytes"}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/ws/plot.py"}}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/ws/plot.py"},"output":"wrote"}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"mcp_tensorizer_run_problem","tool_info":{"name":"mcp_tensorizer_run_problem","parameters":{"params":{}}}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"mcp_tensorizer_run_problem","tool_info":{"name":"mcp_tensorizer_run_problem","output":"Run succeeded."}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"tensorizer","ToolName":"run_problem","Arguments":{"params":{"g":9.8}}}}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":4,"state":"ERROR","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"tensorizer","ToolName":"run_problem","Arguments":{"params":{"g":9.8}}},"error":{"type":"TOOL_ERROR","message":"boom"}}}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"All "}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"good."}}
+{"event":"result","result":{"conversation_id":"agy-1","status":"SUCCESS","response":"All good."}}
 """
 
 
-def test_gemini_events_map_to_the_panel_events(tmp_path):
-    m = gemini.Mapper()
-    events = _map(m, GEMINI_SAMPLE)
-    assert m.session == "g-1"
+def test_antigravity_events_map_to_the_panel_events(tmp_path):
+    m = antigravity.Mapper()
+    events = _map(m, ANTIGRAVITY_SAMPLE)
+    assert m.session == "agy-1"
     assert events == [
-        {"type": "text", "delta": "Let me "},
-        {"type": "text", "delta": "look."},
-        {"type": "tool", "id": "r1", "name": "Read", "input": {"file_path": "main.py"}},
-        {"type": "tool_result", "id": "r1", "ok": True, "text": "def run"},
-        {"type": "tool", "id": "r2", "name": "mcp__tensorizer__run_problem", "input": {}},
-        {"type": "tool_result", "id": "r2", "ok": False, "text": "failed"},
-        {"type": "text", "delta": "\n\nFixed."},
+        {"type": "tool", "id": "step_1", "name": "Read", "input": {"Path": "/ws/main.py", "file_path": "/ws/main.py"}},
+        {"type": "tool_result", "id": "step_1", "ok": True, "text": "1 lines, 10 bytes"},
+        {"type": "tool", "id": "step_2", "name": "Write", "input": {"Path": "/ws/plot.py", "file_path": "/ws/plot.py"}},
+        {"type": "tool_result", "id": "step_2", "ok": True, "text": "wrote"},
+        {"type": "tool", "id": "step_3", "name": "mcp__tensorizer__run_problem", "input": {"params": {}}},
+        {"type": "tool_result", "id": "step_3", "ok": True, "text": "Run succeeded."},
+        {"type": "tool", "id": "step_4", "name": "mcp__tensorizer__run_problem", "input": {"params": {"g": 9.8}}},
+        {"type": "tool_result", "id": "step_4", "ok": False, "text": "boom"},
+        {"type": "text", "delta": "\n\nAll "},
+        {"type": "text", "delta": "good."},
     ]
-    env = gemini.env(tmp_path / "settings.json", "http://x/mcp/t")
-    settings = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
-    assert env == {"GEMINI_CLI_SYSTEM_SETTINGS_PATH": str(tmp_path / "settings.json")}
-    assert "run_shell_command" in settings["tools"]["exclude"] and "run_shell_command" not in settings["tools"]["core"]
-    assert settings["mcpServers"]["tensorizer"] == {"httpUrl": "http://x/mcp/t", "trust": True}
-    assert gemini.command("gemini", None, True) == [
-        *("gemini", "--output-format", "stream-json", "--approval-mode", "auto_edit", "--resume", "latest")
+
+    # Non-streamed response fallback when no agent_response text_delta was emitted
+    fallback = antigravity.Mapper()
+    assert fallback(
+        {"event": "result", "result": {"conversation_id": "agy-2", "status": "SUCCESS", "response": "Done."}}
+    ) == [{"type": "text", "delta": "Done."}]
+    assert fallback.session == "agy-2"
+    assert m({"event": "result", "result": {"status": "ERROR", "error": "auth failed"}}) == [
+        {"type": "error", "message": "auth failed"}
     ]
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sf = tmp_path / "settings.json"
+    cleanup = antigravity.prepare(ws, sf, "http://127.0.0.1:8000/mcp/tok")
+    try:
+        cfg = json.loads(sf.read_text(encoding="utf-8"))
+        assert cfg["agentMode"] == "accept-edits"
+        assert cfg["allowNonWorkspaceAccess"] is False
+        assert "mcp(tensorizer/*)" in cfg["permissions"]["allow"]
+        assert "command(*)" in cfg["permissions"]["deny"]
+        mcp = json.loads((ws / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        tensorizer_mcp = mcp["mcpServers"]["tensorizer"]
+        assert tensorizer_mcp["serverUrl"] == "http://127.0.0.1:8000/mcp/tok"
+        assert tensorizer_mcp["tools"]["run_problem"]["eager"] is True
+        assert set(tensorizer_mcp["enabledTools"]) >= {"run_problem", "wait_render", "ask_user"}
+    finally:
+        cleanup()
+    assert not sf.exists() and not (ws / ".agents" / "mcp_config.json").exists() and not (ws / ".agents").exists()
+
+    assert antigravity.command("agy", sf, "gemini-4-hydrogen-low", "agy-1") == [
+        "agy",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--settings",
+        str(sf),
+        "--model",
+        "gemini-4-hydrogen-low",
+        "--conversation",
+        "agy-1",
+    ]
+    assert json.loads(antigravity.stdin_message("hello")) == {"event": "user", "message": {"content": "hello"}}
 
 
 def test_a_cli_runs_in_the_workspace_with_the_prompt_on_stdin(tmp_path):
-    """The subprocess plumbing, with a stand-in CLI that echoes stdin and cwd as Gemini-style events."""
+    """The subprocess plumbing, with a stand-in CLI that echoes stdin and cwd as Antigravity events."""
     import asyncio
 
     script = (
         "import json, os, sys; p = sys.stdin.read(); "
         "print('banner text'); "
-        "print(json.dumps({'type': 'init', 'session_id': 's9'})); "
-        "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': p + ' @ ' + os.getcwd()})); "
+        "print(json.dumps({'event': 'init', 'conversation_id': 's9'})); "
+        "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 's9', 'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response', 'text_delta': p + ' @ ' + os.getcwd()}})); "
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 's9', 'status': 'SUCCESS'}})); "
         "print('secret-token', file=sys.stderr); sys.exit(int(p == 'fail'))"
     )
 
     async def go(prompt):
-        mapper = gemini.Mapper()
+        mapper = antigravity.Mapper()
         out = [
             e
             async for e in cli.run(
@@ -232,6 +310,76 @@ def test_a_cli_runs_in_the_workspace_with_the_prompt_on_stdin(tmp_path):
     _, events = asyncio.run(go("fail"))
     assert events[-1]["type"] == "error" and "code 1" in events[-1]["message"]
     assert "secret-token" not in events[-1]["message"] and "***" in events[-1]["message"]
+
+
+def test_custom_agent_plugin_wires_into_scan_and_chat(tmp_path, monkeypatch):
+    """Registering a new CliAgentPlugin automatically wires it into scan() and agent.chat()."""
+    import asyncio
+
+    monkeypatch.setattr(agent, "ENABLED", True)
+    monkeypatch.setattr(agent, "LOCAL_ALLOWED", True)
+    monkeypatch.setattr(agent, "WORK_ROOT", tmp_path)
+
+    script = (
+        "import json, sys; p = sys.stdin.read(); "
+        "print(json.dumps({'event': 'init', 'conversation_id': 'dummy-1'})); "
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response', 'text_delta': 'plugin:' + p.splitlines()[-1]}})); "
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'dummy-1', 'status': 'SUCCESS'}}))"
+    )
+
+    class DummyPlugin(CliAgentPlugin):
+        id = "dummy-agent"
+        label = "Dummy Agent"
+        commands = ("dummy-agent",)
+        docs = "https://example.com/dummy"
+        experimental = True
+
+        def find_executable(self) -> str | None:
+            return sys.executable
+
+        def check_login(self, exe: str | None) -> bool | None:
+            return True
+
+        def prepare_turn(self, ctx: TurnContext, exe: str, prompt: str, mcp_url: str) -> CliSpec:
+            return CliSpec(
+                argv=[exe, "-c", script],
+                prompt=prompt,
+                mapper=antigravity.Mapper(),
+                env={"PYTHONIOENCODING": "utf-8"},
+            )
+
+    plugin = DummyPlugin()
+    registry.register(plugin)
+    try:
+        scanned = {a["id"]: a for a in scan.scan()}
+        assert "dummy-agent" in scanned
+        assert scanned["dummy-agent"]["label"] == "Dummy Agent"
+        assert scanned["dummy-agent"]["installed"] is True
+        assert scanned["dummy-agent"]["logged_in"] is True
+
+        async def run_turn():
+            return [
+                e
+                async for e in agent.chat(
+                    None,
+                    "mechanics/simple_pendulum",
+                    "hello-plugin",
+                    None,
+                    None,
+                    "test-client",
+                    {},
+                    agent="dummy-agent",
+                    mcp_base="http://127.0.0.1:8000",
+                )
+            ]
+
+        events = asyncio.run(run_turn())
+        assert events[0]["type"] == "session"
+        assert any(e == {"type": "text", "delta": "plugin:hello-plugin"} for e in events)
+        assert events[-1]["type"] == "done"
+    finally:
+        registry.unregister("dummy-agent")
+        scan._found.pop("dummy-agent", None)
 
 
 # --- CLOUD: the MCP server ------------------------------------------------------------------------------------------
@@ -367,3 +515,41 @@ def test_a_claude_code_subscription_login_is_detected(monkeypatch, tmp_path):
     assert scan.logged_in("claude-code") is None  # nothing seen: unknown, simply tried
     monkeypatch.setattr(scan, "_keychain_item", lambda service: service == "Claude Code-credentials")
     assert scan.logged_in("claude-code") is True
+
+
+def test_run_in_session_forwards_queued_progress_and_status(tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(agent, "WORK_ROOT", tmp_path)
+    monkeypatch.setattr(agent.limits, "user_code_allowed", lambda: True)
+    s = agent._session(None, "mechanics/simple_pendulum")
+    s.sink = asyncio.Queue()
+
+    async def fake_stream(*a, **kw):
+        yield {"type": "queued", "position": 2}
+        yield {"type": "line", "text": "", "replace": False}
+        yield {"type": "line", "text": "solving trajectory", "replace": False}
+        yield {"type": "line", "text": "solving trajectory", "replace": False}  # duplicate skipped
+        yield {"type": "line", "text": '{"output": "ignore.gif"}', "replace": False}  # JSON line skipped
+        yield {"type": "progress", "done": 3, "total": 10, "stage": "frames"}
+        yield {
+            "type": "result",
+            "run_id": "abc123",
+            "output": "simple_pendulum.gif",
+            "console": "ok",
+            "tests": {"passed": 4, "failed": 0, "ok": True},
+        }
+
+    monkeypatch.setattr(agent, "stream_problem", fake_stream)
+    text, is_error = asyncio.run(agent.run_in_session(s, {}, "test-client"))
+    assert not is_error and "Run succeeded" in text
+
+    events = []
+    while not s.sink.empty():
+        events.append(s.sink.get_nowait())
+    assert events == [
+        {"type": "queued", "position": 2},
+        {"type": "status", "text": "solving trajectory"},
+        {"type": "progress", "done": 3, "total": 10, "stage": "frames"},
+        {"type": "run", "output": "/api/outputs/abc123/simple_pendulum.gif", "console": "ok", "ok": True},
+    ]

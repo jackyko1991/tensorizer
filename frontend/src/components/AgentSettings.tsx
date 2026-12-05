@@ -17,8 +17,9 @@ import { useLang } from "../i18n";
 export interface AgentChoice {
   mode: AgentMode;
   local: LocalAgentId;
-  localModel: string; // Claude Code (local): one of the status models
-  cliModel: string; // Codex / OpenCode / Gemini: free text, "" = the CLI's default
+  localModel: string; // legacy field for Claude Code
+  cliModel: string; // legacy field for CLI agents
+  localModels?: Record<string, string>; // per-plugin chosen model
   provider: string; // API: anthropic | openrouter
   apiModel: string;
 }
@@ -31,9 +32,17 @@ export const DEFAULT_CHOICE: AgentChoice = {
   local: "claude-code",
   localModel: "",
   cliModel: "",
+  localModels: {},
   provider: "anthropic",
   apiModel: "",
 };
+
+/** Chosen model for a local agent plugin, falling back to its first listed model (or "" for default). */
+export function localModelFor(choice: AgentChoice, agentId: string, models: string[]): string {
+  const saved = choice.localModels?.[agentId] ?? (agentId === "claude-code" ? choice.localModel : choice.cliModel);
+  if (models.length > 0) return models.includes(saved) ? saved : models[0];
+  return "";
+}
 
 const KEY_LINKS: Record<string, { href: string; placeholder: string }> = {
   anthropic: {
@@ -219,31 +228,44 @@ export default function AgentSettings({
                 ))}
               </ul>
             )}
-            {found?.some((a) => a.id === choice.local && a.installed) && (
-              <div className="flex items-center gap-2">
-                <span className="w-16 shrink-0 font-medium text-gray-600">
-                  {t("agent.model")}
-                </span>
-                {choice.local === "claude-code" ? (
+            {(() => {
+              const selectedFound = found?.find((a) => a.id === choice.local && a.installed);
+              if (!selectedFound) return null;
+              const models = selectedFound.models?.length
+                ? selectedFound.models
+                : choice.local === "claude-code"
+                  ? status.models
+                  : [];
+              const value = localModelFor(choice, choice.local, models);
+              return (
+                <div className="flex items-center gap-2">
+                  <span className="w-16 shrink-0 font-medium text-gray-600">{t("agent.model")}</span>
                   <select
-                    value={choice.localModel || status.models[0]}
-                    onChange={(e) => set({ localModel: e.target.value })}
-                    className="flex-1 rounded border border-gray-300 bg-white px-1.5 py-1"
+                    value={value}
+                    onChange={(e) =>
+                      set({
+                        localModels: {
+                          ...choice.localModels,
+                          [choice.local]: e.target.value,
+                        },
+                        ...(choice.local === "claude-code" ? { localModel: e.target.value } : {}),
+                      })
+                    }
+                    className="min-w-0 flex-1 rounded border border-gray-300 bg-white px-1.5 py-1 font-mono"
                   >
-                    {status.models.map((m) => (
-                      <option key={m}>{m}</option>
-                    ))}
+                    {models.length > 0 ? (
+                      models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))
+                    ) : (
+                      <option value="">{t("ag.modelDefault")}</option>
+                    )}
                   </select>
-                ) : (
-                  <input
-                    value={choice.cliModel}
-                    onChange={(e) => set({ cliModel: e.target.value.trim() })}
-                    placeholder={t("ag.modelDefault")}
-                    className="min-w-0 flex-1 rounded border border-gray-300 bg-white px-2 py-1 font-mono"
-                  />
-                )}
-              </div>
-            )}
+                </div>
+              );
+            })()}
           </div>
         ))}
 

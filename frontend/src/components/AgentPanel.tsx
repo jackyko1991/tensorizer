@@ -25,6 +25,7 @@ import {
   listConversations,
   openRouterCallback,
   RunFailed,
+  scanAgents,
   turnInfo,
   type AgentEvent,
   type Conversation,
@@ -39,7 +40,7 @@ import { activeServer } from "../servers";
 import type { Problem } from "../types";
 import AgentMascot from "./AgentMascot";
 import { captureTab, CaptureError, MAX_SCREENSHOT_BYTES, pngBytes, ScreenshotPreview } from "./AgentScreenshot";
-import AgentSettings, { COMING_MODES, DEFAULT_CHOICE, type AgentChoice } from "./AgentSettings";
+import AgentSettings, { COMING_MODES, DEFAULT_CHOICE, localModelFor, type AgentChoice } from "./AgentSettings";
 import GearIcon from "./GearIcon";
 import Tex, { RichText } from "./Tex";
 import DownloadIcon from "./DownloadIcon";
@@ -156,13 +157,15 @@ function fieldDetail(el: HTMLInputElement | HTMLTextAreaElement, region: Region)
   if (region === "equations" && label) return label;
   return "(editing)";
 }
-const AGENT_NAMES: Record<AgentId, string> = {
-  "claude-code": "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  gemini: "Gemini CLI",
-  "claude-api": "Claude Code",
-};
+function agentLabelOf(id: string, found: FoundAgent[] | null, status: AgentStatus | null): string {
+  const lookup = id === "claude-api" ? "claude-code" : id;
+  const name =
+    found?.find((a) => a.id === lookup)?.label ??
+    status?.agents.find((a) => a.id === lookup)?.label ??
+    status?.agents.find((a) => a.id === id)?.label ??
+    lookup;
+  return name.replace(/\s*\((?:local|本機|本机|lokal|ローカル|локально|로컬|लोकल)\)$/i, "");
+}
 
 function storage(kind: "session" | "local"): Storage | null {
   try {
@@ -285,6 +288,7 @@ export default function AgentPanel({
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState<string | null>(null); // the chat that is answering
   const [progress, setProgress] = useState<string | null>(null); // "waiting for a slot", "render queued", ...
+  const [renderProgress, setRenderProgress] = useState<{ done: number; total: number; stage: string } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [full, setFull] = useState(false); // full screen, with a margin so it still reads as the top layer
   // Where the panel is once the user has resized it (any edge or corner); null: the default spot, bottom right.
@@ -366,7 +370,9 @@ export default function AgentPanel({
   }, []);
 
   // Re-detect what this backend offers whenever it changes (nothing on the machine is searched until asked).
+  const autoRefreshed = useRef(false);
   useEffect(() => {
+    autoRefreshed.current = false;
     setStatus("checking");
   }, [backendKey]);
   useEffect(() => {
@@ -377,6 +383,21 @@ export default function AgentPanel({
       if (s && load(CHOICE_STORE, "local") === null) {
         const localReady = s.modes?.local && s.default === "claude-code";
         setChoiceState((c) => ({ ...c, mode: localReady || COMING_MODES.has("api") ? "local" : "api" }));
+      }
+      // If the user previously scanned, keep their cached list in sync with backend plugin/model updates.
+      if (s && found) {
+        const pluginIds = s.plugins;
+        if (pluginIds) {
+          const pruned = found.filter((a) => pluginIds.includes(a.id));
+          if (pruned.length !== found.length) setFound(pruned);
+        }
+        const idsDiffer =
+          !!pluginIds && (pluginIds.length !== found.length || pluginIds.some((id, i) => found[i]?.id !== id));
+        const staleAgent = found.some((a) => a.installed && (!a.models?.length || a.logged_in === null));
+        if (!autoRefreshed.current && s.modes?.local && (idsDiffer || staleAgent)) {
+          autoRefreshed.current = true;
+          scanAgents().then(setFound).catch(() => {});
+        }
       }
     });
   }, [open, status]);
@@ -406,8 +427,8 @@ export default function AgentPanel({
     choice.mode === "cloud"
       ? `${t("ag.cloudAgent")} (${t("ag.modeCloud")})`
       : choice.mode === "api"
-        ? `${AGENT_NAMES[agentId]} · ${choice.provider === "openrouter" ? "OpenRouter" : "Anthropic"} (${t("ag.modeApi")})`
-        : `${AGENT_NAMES[agentId]} (${t("ag.modeLocal")})`;
+        ? `${agentLabelOf("claude-code", found, st)} · ${choice.provider === "openrouter" ? "OpenRouter" : "Anthropic"} (${t("ag.modeApi")})`
+        : `${agentLabelOf(agentId, found, st)} (${t("ag.modeLocal")})`;
   // Nothing usable yet: open the Agent form so the choice (or the key field) is right there.
   useEffect(() => {
     if (open && st?.enabled && !connected) setSettingsOpen(true);
@@ -530,7 +551,10 @@ export default function AgentPanel({
       source === "cloud" ||
       (turn != null && typeof e.seq === "number" && e.seq > (appliedSeq(turn) ?? Number.POSITIVE_INFINITY));
     const applied = () => turn && typeof e.seq === "number" && setApplied(turn, e.seq);
-    if (e.type === "waiting") return setProgress(t("ag.waitingAgents"));
+    if (e.type === "waiting") {
+      setRenderProgress(null);
+      return setProgress(t("ag.waitingAgents"));
+    }
     if (e.type === "question") {
       const q = { kind: "question" as const, id: e.id, question: e.question, options: e.options, multi: !!e.multi };
       return edit(m, (c) => {
@@ -539,8 +563,21 @@ export default function AgentPanel({
         return { ...c, messages: [...c.messages.slice(0, -1), { ...last, blocks: [...last.blocks, q] }] };
       });
     }
-    if (e.type === "queued") return setProgress(t("ag.queued").replace("{n}", String(e.position)));
-    if (e.type !== "session") setProgress(null);
+    if (e.type === "queued") {
+      setRenderProgress(null);
+      return setProgress(t("ag.queued").replace("{n}", String(e.position)));
+    }
+    if (e.type === "progress") {
+      return setRenderProgress({ done: e.done, total: e.total, stage: e.stage ?? "" });
+    }
+    if (e.type === "status") {
+      setRenderProgress(null);
+      return setProgress(e.text.includes("tests: test.py") ? t("ag.progressTests") : e.text);
+    }
+    if (e.type !== "session") {
+      setProgress(null);
+      if (e.type === "run" || e.type === "tool_result") setRenderProgress(null);
+    }
     const update = (fn: (blocks: Block[]) => Block[]) =>
       edit(m, (c) => {
         const last = c.messages[c.messages.length - 1];
@@ -608,7 +645,7 @@ export default function AgentPanel({
           messages: [
             ...c.messages,
             { role: "user", blocks: [{ kind: "text", text: info.message }] },
-            { role: "assistant", blocks: [], agent: AGENT_NAMES[info.agent as AgentId] ?? info.agent },
+            { role: "assistant", blocks: [], agent: agentLabelOf(info.agent, found, st) },
           ],
         }));
         const live = info.status === "running";
@@ -627,6 +664,7 @@ export default function AgentPanel({
             abort.current = null;
             setNotice(null);
             setProgress(null);
+            setRenderProgress(null);
           }
         }
       }
@@ -816,7 +854,7 @@ export default function AgentPanel({
             },
           ],
         },
-        { role: "assistant", blocks: [], agent: AGENT_NAMES[agentId] },
+        { role: "assistant", blocks: [], agent: agentLabelOf(agentId, found, st) },
       ],
     }));
     abort.current = new AbortController();
@@ -852,12 +890,13 @@ export default function AgentPanel({
     };
     setPageSel(null);
     setShot(null);
+    const localModels = foundAgent?.models?.length
+      ? foundAgent.models
+      : choice.local === "claude-code"
+        ? (st?.models ?? [])
+        : [];
     const model =
-      choice.mode === "api"
-        ? choice.apiModel
-        : choice.local === "claude-code"
-          ? choice.localModel || st?.models[0]
-          : choice.cliModel;
+      choice.mode === "api" ? choice.apiModel : localModelFor(choice, choice.local, localModels);
     const body = {
       session: (chats[m] ?? EMPTY_CHAT).session,
       problem: target,
@@ -881,6 +920,7 @@ export default function AgentPanel({
     } finally {
       setBusy(null);
       setProgress(null);
+      setRenderProgress(null);
       abort.current = null;
     }
   }
@@ -1152,10 +1192,13 @@ export default function AgentPanel({
                     ),
                   )}
                   {busy === chatKey && i === messages.length - 1 && (
-                    <div className="text-xs text-gray-400" data-testid="agent-working">
-                      <span className="animate-pulse">●</span> {progress ?? currentStep(m.blocks) ?? t("agent.working")}
-                      {startedAt && <span className="ml-1 tabular-nums">· {Math.max(0, Math.round((now - startedAt) / 1000))} s</span>}
-                    </div>
+                    <WorkingIndicator
+                      blocks={m.blocks}
+                      progress={progress}
+                      renderProgress={renderProgress}
+                      startedAt={startedAt}
+                      now={now}
+                    />
                   )}
                   {/* below a finished answer: copy its text (as Markdown) */}
                   {!(busy === chatKey && i === messages.length - 1) && copyText(m.blocks) && (
@@ -1607,6 +1650,47 @@ function currentStep(blocks: Block[]): string | null {
   const last = [...blocks].reverse().find((b) => b.kind === "tool");
   if (!last || last.kind !== "tool" || last.ok !== undefined) return null;
   return `${`${TOOL_LABEL[last.name] ?? last.name} ${stepTarget(last)}`.trim()}…`;
+}
+
+function WorkingIndicator({
+  blocks,
+  progress,
+  renderProgress,
+  startedAt,
+  now,
+}: {
+  blocks: Block[];
+  progress: string | null;
+  renderProgress: { done: number; total: number; stage: string } | null;
+  startedAt: number | null;
+  now: number;
+}) {
+  const { t } = useLang();
+  const pct =
+    renderProgress && renderProgress.total > 0
+      ? Math.min(100, Math.round((renderProgress.done / renderProgress.total) * 100))
+      : null;
+  const lastBlock = blocks[blocks.length - 1];
+  const label =
+    pct !== null && renderProgress
+      ? `${pct}% (${renderProgress.done}/${renderProgress.total})${renderProgress.stage ? ` · ${renderProgress.stage}` : ""}`
+      : progress ?? currentStep(blocks) ?? (lastBlock?.kind === "text" ? t("ag.progressWriting") : t("agent.working"));
+  const secs = startedAt ? Math.max(0, Math.round((now - startedAt) / 1000)) : null;
+
+  return (
+    <div className="space-y-1 text-xs text-gray-400" data-testid="agent-working">
+      <div className="flex items-center gap-1.5">
+        <span className="animate-pulse text-blue-500">●</span>
+        <span className="min-w-0 truncate">{label}</span>
+        {secs !== null && <span className="shrink-0 tabular-nums">· {secs} s</span>}
+      </div>
+      {pct !== null && (
+        <div className="h-1 w-full overflow-hidden rounded-full bg-gray-200">
+          <div className="h-full bg-blue-600 transition-[width] duration-200" style={{ width: `${pct}%` }} />
+        </div>
+      )}
+    </div>
+  );
 }
 
 function Steps({ steps, live }: { steps: Extract<Block, { kind: "tool" }>[]; live: boolean }) {

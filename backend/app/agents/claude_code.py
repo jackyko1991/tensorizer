@@ -9,8 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
+
+from .base import AgentPlugin, TurnContext
+
+MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+# OpenRouter through its Anthropic-compatible endpoint, as documented for Claude Code:
+# https://openrouter.ai/docs/guides/guides/claude-code-integration (ids from GET https://openrouter.ai/api/v1/models)
+OPENROUTER_BASE = "https://openrouter.ai/api"
+OPENROUTER_MODELS = ("anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5")
+PROVIDERS = {"anthropic": list(MODELS), "openrouter": list(OPENROUTER_MODELS)}
 
 
 def _inside(path: str, root: Path) -> bool:
@@ -166,3 +177,86 @@ async def run(
                 yield {"type": "done", "cost_usd": m.total_cost_usd}
     finally:
         task.cancel()  # the visitor pressed stop or closed the tab: end Claude Code too
+
+
+def _bundled_claude() -> str | None:
+    """The Claude Code CLI shipped inside claude-agent-sdk."""
+    try:
+        import claude_agent_sdk
+    except ImportError:
+        return None
+    for p in sorted((Path(claude_agent_sdk.__file__).parent / "_bundled").glob("claude*")):
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def _claude_account() -> bool:
+    """Claude Code's config (~/.claude.json, or .claude.json in CLAUDE_CONFIG_DIR) names the signed-in account
+    under "oauthAccount" after `claude` /login. Only the key's presence is read."""
+    folder = os.environ.get("CLAUDE_CONFIG_DIR")
+    path = Path(folder) / ".claude.json" if folder else Path.home() / ".claude.json"
+    try:
+        with open(path, encoding="utf-8") as f:
+            return bool(json.load(f).get("oauthAccount"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+class ClaudeCodePlugin(AgentPlugin):
+    id = "claude-code"
+    label = "Claude Code"
+    commands = ("claude",)
+    docs = "https://docs.claude.com/en/docs/claude-code"
+    experimental = False
+    models = MODELS
+    needs_mcp = False
+
+    def find_executable(self) -> str | None:
+        return super().find_executable() or _bundled_claude()
+
+    def check_login(self, exe: str | None) -> bool | None:
+        from . import scan
+
+        cfg = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
+        if (cfg / ".credentials.json").is_file() or bool(os.environ.get("ANTHROPIC_API_KEY")):
+            return True
+        if _claude_account():  # a subscription login (on macOS its token is in the Keychain, not in a file)
+            return True
+        if sys.platform == "darwin":
+            return True if scan._keychain_item("Claude Code-credentials") else None
+        return False
+
+    async def run(self, ctx: TurnContext, exe: str | None) -> AsyncIterator[dict]:
+        env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CONFIG_DIR": str(ctx.work_dir / ".claude")}
+        if not ctx.api_mode:
+            env.pop("CLAUDE_CONFIG_DIR")  # use this machine's own Claude Code login
+        elif ctx.provider == "openrouter":  # exactly the variables OpenRouter documents for Claude Code
+            env.update(
+                ANTHROPIC_BASE_URL=OPENROUTER_BASE,
+                ANTHROPIC_AUTH_TOKEN=ctx.api_key or "",
+                ANTHROPIC_API_KEY="",
+            )
+        else:
+            env["ANTHROPIC_API_KEY"] = ctx.api_key or ""  # the visitor's key, for this chat's Claude Code process only
+        hint = (
+            " — check the API key in the Agent settings."
+            if ctx.api_mode
+            else " — Claude Code isn't logged in on this computer; switch the Agent to API and enter a key."
+        )
+        async for event in run(
+            ctx.session,
+            ctx.message,
+            model=ctx.model or MODELS[0],
+            env=env,
+            system_prompt=ctx.system_prompt,
+            max_turns=ctx.max_turns,
+            run_tool=ctx.run_tool,
+            sink=ctx.sink,
+            secrets=ctx.secrets,
+            login_hint=hint,
+        ):
+            yield event
+
+
+PLUGIN = ClaudeCodePlugin()

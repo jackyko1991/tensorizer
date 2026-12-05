@@ -1,11 +1,12 @@
-"""Adapters that let the AI Assistant drive different coding agents on one problem's workspace.
+"""Plugin adapters that let the AI Assistant drive different coding agents on one problem's workspace.
 
-Every adapter is an async generator `run(...)` yielding the panel's NDJSON events (text, tool, tool_result, run,
-error, done). `agent.chat` adds session/files/problem around them, so all agents look the same to the page.
+Every agent implements `base.AgentPlugin` (or `base.CliAgentPlugin` for subprocess CLIs) and registers itself in
+`registry.py` (or via a `tensorizer.agents` entry point). `agent.chat` adds session/files/problem around them, so all
+agents look the same to the page.
 
+- base, registry: the `AgentPlugin` / `CliAgentPlugin` interfaces, `TurnContext`, and plugin discovery.
 - claude_code: Claude Code through the Claude Agent SDK (this machine's login, or an API key / OpenRouter).
-- codex, opencode, gemini: the OpenAI Codex CLI, OpenCode and the Gemini CLI, run as non-interactive subprocesses
-  with JSON output (OpenCode and Gemini remain experimental). They reach `run_problem` through Tensorizer's own
-  MCP server (mcp_server.py) with a token scoped to the chat's workspace.
-- scan: which of these CLIs are installed on this machine (and, where cheap to tell, logged in).
+- antigravity, codex, opencode: subprocess CLI plugins wired to Tensorizer's MCP server (`mcp_server.py`) with a
+  token scoped to the chat's workspace (OpenCode remains experimental).
+- scan: probes every registered plugin on this machine (installed, version, login status).
 """

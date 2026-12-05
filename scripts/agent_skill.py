@@ -5,7 +5,7 @@
 writes <out>/agent/:
     SKILL.md               Claude Code skill (also installed by the plugin marketplace in .claude-plugin/)
     AGENTS.md              the same instructions for Codex, OpenCode and other agents that read AGENTS.md
-    GEMINI.md              the same for Gemini CLI
+    GEMINI.md              the same for agents that read GEMINI.md
     tensorizer-skill.zip   tensorizer/SKILL.md, to upload in Claude Desktop / claude.ai (Customize › Skills)
 
 Called by build_assets.py, so the site always serves the current skill.

@@ -18,7 +18,10 @@ tool_use {part: {id, tool, state: {status: "completed" | "error", input, output 
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
+from .base import CliAgentPlugin, CliSpec, TurnContext
 from .cli import tool_input, tool_name
 
 LABEL = "OpenCode"
@@ -81,3 +84,28 @@ class Mapper:
             msg = err.get("message") or (err.get("data") or {}).get("message") or "OpenCode failed"
             return [{"type": "error", "message": str(msg)}]
         return []
+
+
+class OpenCodePlugin(CliAgentPlugin):
+    id = "opencode"
+    label = "OpenCode"
+    commands = ("opencode",)
+    docs = "https://opencode.ai/docs/cli/"
+    experimental = True
+    models = (
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-sonnet-5.5",
+        "openai/gpt-6.2-sol",
+        "google/gemini-2.5-pro",
+    )
+
+    def check_login(self, exe: str | None) -> bool | None:
+        data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        return True if (data / "opencode" / "auth.json").is_file() else None
+
+    def prepare_turn(self, ctx: TurnContext, exe: str, prompt: str, mcp_url: str) -> CliSpec:
+        argv = command(exe, str(ctx.session.workspace), ctx.model, ctx.session.cli_session)
+        return CliSpec(argv=argv, prompt=prompt, mapper=Mapper(), env=env(mcp_url))
+
+
+PLUGIN = OpenCodePlugin()

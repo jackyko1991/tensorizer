@@ -2,9 +2,9 @@
 
 Nothing new is built here: the agent loop, tools and context handling are the agent's own. This module only
   * gives each chat session its own workspace (a copy of one problem folder, deleted after 30 idle minutes),
-  * picks the agent (backend/app/agents/): Claude Code via the Claude Agent SDK, or, on a personal machine, the
-    Codex / OpenCode / Gemini CLI found there; each works only inside that folder and renders the problem through
-    one tool, `run_problem`, which uses the shared run queue,
+  * picks the agent (backend/app/agents/): any registered local coding-agent plugin (Claude Code, Antigravity CLI,
+    Codex, OpenCode, or third-party `tensorizer.agents` plugins); each works only inside that folder and renders
+    the problem through `run_problem`, which uses the shared run queue,
   * passes the visitor's API key (Anthropic or OpenRouter) to that session's agent process only (never stored or
     logged), or, on a personal machine (AGENT_AUTH=local), lets the agent use the machine's own login,
   * turns the agent's output into the newline-delimited JSON events the web page draws.
@@ -29,22 +29,14 @@ from pathlib import Path
 from tensorizer_physics.auth import output_url
 
 from . import limits
+from .agents.claude_code import MODELS, OPENROUTER_MODELS, PROVIDERS
 from .runner import CODE_FILES, PROBLEMS, RunError, copy_core, problem_dir, stream_problem
 
 # The agent and the Workspace: AGENT_ENABLED=1/0; unset, on only for a token-protected own server.
 ENABLED = os.environ.get("AGENT_ENABLED", "1" if limits.private_with_token() else "0") == "1"
-# On a personal machine (AGENT_AUTH=local) the agent may use this machine's Claude Code login; a shared server
+# On a personal machine (AGENT_AUTH=local) the agent may use this machine's local CLI logins; a shared server
 # only ever uses the visitor's own API key.
 LOCAL_ALLOWED = os.environ.get("AGENT_AUTH") == "local"
-AGENTS = ("claude-code", "claude-api", "codex", "opencode", "gemini")
-LOCAL_CLIS = ("codex", "opencode", "gemini")  # offered only after "Search this computer"
-MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-# OpenRouter through its Anthropic-compatible endpoint, as documented for Claude Code:
-# https://openrouter.ai/docs/guides/guides/claude-code-integration (ids from GET https://openrouter.ai/api/v1/models)
-OPENROUTER_BASE = "https://openrouter.ai/api"
-OPENROUTER_MODELS = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5"]
-PROVIDERS = {"anthropic": MODELS, "openrouter": OPENROUTER_MODELS}
-_CLI_MODEL = re.compile(r"^[\w./:~@-]{1,100}$")  # a model name a CLI may get on its command line
 MAX_SCREENSHOT_BYTES = 3 * 1024 * 1024
 CONTEXT_DIR = "_context"  # screenshots etc. the user attached, inside the workspace so the agent can read them
 MAX_TURNS = int(os.environ.get("AGENT_MAX_TURNS", "24"))
@@ -157,6 +149,8 @@ def local_claude() -> dict:
 def status() -> dict:
     """What the AI Assistant can use on this server, for the panel's Agent form. Nothing is run here: the other
     local agents are only looked for when the user clicks "Search this computer" (POST /api/agents/scan)."""
+    from .agents import registry
+
     local = local_claude()
     return {
         "enabled": ENABLED,
@@ -172,8 +166,9 @@ def status() -> dict:
                 ],
             },
         ],
+        "plugins": list(registry.ids()),
         "default": "claude-code" if local["available"] and local["logged_in"] is not False else "claude-api",
-        "models": MODELS,
+        "models": list(MODELS),
         "workspace": ENABLED,
         # Which of the three modes this server offers: LOCAL only on the user's own machine.
         "modes": {"local": ENABLED and LOCAL_ALLOWED, "cloud": ENABLED, "api": ENABLED},
@@ -639,9 +634,24 @@ async def run_in_session(s: Session, params: dict, client_id: str) -> tuple[str,
     try:
         resolved = resolve_params(load_meta(s.workspace), params or {})
         result = None
+        last_status = ""
         async for e in stream_problem(category, slug, resolved, None, False, client_id, s.workspace.parents[2]):
             if e["type"] == "queued":
                 await report(e)
+            elif e["type"] == "progress":
+                await report(
+                    {
+                        "type": "progress",
+                        "done": int(e["done"]),
+                        "total": int(e["total"]),
+                        "stage": str(e.get("stage", "")),
+                    }
+                )
+            elif e["type"] == "line":
+                line = str(e.get("text", "")).strip()
+                if line and not line.startswith('{"output"') and line != last_status:
+                    last_status = line
+                    await report({"type": "status", "text": line[:160]})
             elif e["type"] == "result":
                 result = e
         if result is None:
@@ -687,11 +697,12 @@ def ask_in_session(s: Session, question: str, options: list, multi: bool = False
 
 def _model_for(agent: str, provider: str, model: str | None) -> str | None:
     if agent == "claude-api":
-        models = PROVIDERS.get(provider, MODELS)
+        models = PROVIDERS.get(provider, list(MODELS))
         return model if model in models else models[0]
-    if agent == "claude-code":
-        return model if model in MODELS else MODELS[0]
-    return model if model and _CLI_MODEL.match(model) else None  # a CLI: its own default unless a name is given
+    from .agents import registry
+
+    plugin = registry.get(agent)
+    return plugin.resolve_model(model) if plugin else None
 
 
 async def chat(
@@ -707,33 +718,45 @@ async def chat(
     mcp_base: str | None = None,
     sandbox: str | None = None,
 ) -> AsyncIterator[dict]:
-    """One user turn. Yields events: session, text, tool, tool_result, run, queued, files, problem, done | error.
+    """One user turn. Yields events: session, text, tool, tool_result, run, queued, progress, status, files,
+    problem, done | error.
 
-    agent: "claude-code" (this machine's Claude Code login), "claude-api" (Claude Code with the visitor's key for
-    `provider`: anthropic or openrouter), or a local CLI ("codex", "opencode", "gemini"; needs `mcp_base`, the URL
-    this backend is reachable at from the same machine, so the CLI can call run_problem over MCP).
+    agent: "claude-api" (Claude Code with the visitor's key for `provider`: anthropic or openrouter), or any
+    registered local agent plugin id (e.g. "claude-code", "antigravity", "codex", "opencode"; plugins with
+    `needs_mcp=True` require `mcp_base` so the CLI can call run_problem over MCP).
 
     problem "workspace/<id>": a Workspace problem, worked on in place in `sandbox` (the workspace.py sandbox the
     page synced just before, or the agent session of a problem the AI created); edited files (meta.yaml included)
     come back as a `files` event with the re-parsed `entry`, an edited notebook as a `notebook` event.
     """
-    from .agents import claude_code, scan
+    from .agents import registry, scan
+    from .agents.base import TurnContext
 
-    if agent not in AGENTS:
-        agent = "claude-api" if api_key else "claude-code"
+    api_mode = agent == "claude-api"
+    plugin = registry.get("claude-code" if api_mode else agent)
+    if plugin is None:
+        api_mode = bool(api_key)
+        plugin = registry.get("claude-code")
+        assert plugin is not None
+        agent = "claude-api" if api_mode else plugin.id
     if provider not in PROVIDERS:
         provider = "anthropic"
-    if agent != "claude-api" and not LOCAL_ALLOWED:
+    if not api_mode and not LOCAL_ALLOWED:
         yield {"type": "error", "message": "local agents only run on your own computer; use the API option"}
         return
-    if agent == "claude-api" and not api_key:
+    if api_mode and not api_key:
         name = "OpenRouter" if provider == "openrouter" else "Anthropic"
         yield {"type": "error", "message": f"enter your {name} API key in the Agent settings first"}
         return
-    exe = scan.executable(agent) if agent in LOCAL_CLIS else None
-    if agent in LOCAL_CLIS and (exe is None or not mcp_base):
-        yield {"type": "error", "message": f"{agent} was not found on this computer — search again in Agent ▸ Local"}
-        return
+    exe = None
+    if not api_mode and plugin.needs_mcp:
+        exe = scan.executable(plugin.id)
+        if exe is None or not mcp_base:
+            yield {
+                "type": "error",
+                "message": f"{plugin.label} was not found on this computer — search again in Agent ▸ Local",
+            }
+            return
     in_ws = problem.startswith("workspace/")
     if in_ws:
         try:
@@ -759,37 +782,27 @@ async def chat(
     s.busy = True
     s.sink = asyncio.Queue()
     chosen = _model_for(agent, provider, model)
+    ctx = TurnContext(
+        session=s,
+        message=message,
+        model=chosen,
+        system_prompt=SYSTEM + (NEW_PROBLEM if s.problem == NEW_ID and not in_ws else ""),
+        max_turns=MAX_TURNS,
+        client_id=client_id,
+        work_dir=WORK_ROOT / s.id,
+        run_tool=lambda params: run_in_session(s, params, client_id),
+        sink=s.sink,
+        mcp_base=mcp_base,
+        api_key=api_key,
+        provider=provider,
+        secrets=secrets,
+        api_mode=api_mode,
+    )
     try:
         if _active.locked():  # every agent slot is answering someone: say so instead of waiting silently
             yield {"type": "waiting", "reason": "agents"}
         async with _active:
-            if agent in ("claude-code", "claude-api"):
-                env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CONFIG_DIR": str(WORK_ROOT / s.id / ".claude")}
-                if agent == "claude-code":
-                    env.pop("CLAUDE_CONFIG_DIR")  # use this machine's own Claude Code login
-                elif provider == "openrouter":  # exactly the variables OpenRouter documents for Claude Code
-                    env.update(ANTHROPIC_BASE_URL=OPENROUTER_BASE, ANTHROPIC_AUTH_TOKEN=api_key, ANTHROPIC_API_KEY="")
-                else:
-                    env["ANTHROPIC_API_KEY"] = api_key  # the visitor's key, for this chat's Claude Code process only
-                hint = (
-                    " — Claude Code isn't logged in on this computer; switch the Agent to API and enter a key."
-                    if agent == "claude-code"
-                    else " — check the API key in the Agent settings."
-                )
-                stream = claude_code.run(
-                    s,
-                    message,
-                    model=chosen,
-                    env=env,
-                    system_prompt=SYSTEM + (NEW_PROBLEM if s.problem == NEW_ID and not in_ws else ""),
-                    max_turns=MAX_TURNS,
-                    run_tool=lambda params: run_in_session(s, params, client_id),
-                    sink=s.sink,
-                    secrets=secrets,
-                    login_hint=hint,
-                )
-            else:
-                stream = _cli_stream(s, agent, exe, message, chosen, mcp_base, client_id, in_ws)
+            stream = plugin.run(ctx, exe)
             delivered = False
             async for event in stream:
                 if event["type"] == "done" and in_ws:
@@ -846,43 +859,27 @@ def _workspace_results(s: Session, problem: str, before: dict[str, str]) -> list
 def _cli_stream(
     s: Session, agent: str, exe: str, message: str, model: str | None, mcp_base: str, client_id: str, in_ws=False
 ):
-    """A local CLI agent (Codex / OpenCode / Gemini) on the workspace, with run_problem over Tensorizer's MCP."""
-    from . import mcp_server
-    from .agents import cli, codex, gemini, opencode
+    """Run a registered CLI agent plugin on the workspace (kept for direct callers and tests)."""
+    from .agents import registry
+    from .agents.base import TurnContext
 
-    if s.cli_agent != agent:  # a different CLI can't resume another one's conversation
-        s.cli_session, s.cli_agent = None, agent
-    token = mcp_server.session_token(s.id, client_id)
-    url = f"{mcp_base.rstrip('/')}/mcp/{token}"
-    first = s.cli_session is None
-    extra = NEW_PROBLEM if s.problem == NEW_ID and not in_ws else ""
-    rules = (
-        f"{SYSTEM}{extra}\n\nTo render the problem, call the MCP tool "
-        "`run_problem` of the `tensorizer` server (shell commands are disabled); to ask the user a "
-        "multiple-choice question, call its `ask_user` tool.\n\n---\n\n"
+    plugin = registry.get(agent)
+    if plugin is None:
+        raise KeyError(f"unknown agent plugin: {agent}")
+    assert s.sink is not None
+    ctx = TurnContext(
+        session=s,
+        message=message,
+        model=model,
+        system_prompt=SYSTEM + (NEW_PROBLEM if s.problem == NEW_ID and not in_ws else ""),
+        max_turns=MAX_TURNS,
+        client_id=client_id,
+        work_dir=WORK_ROOT / s.id,
+        run_tool=lambda params: run_in_session(s, params, client_id),
+        sink=s.sink,
+        mcp_base=mcp_base,
     )
-    prompt = (rules if first else "") + message
-    ws = str(s.workspace)
-    if agent == "codex":
-        mapper, argv, env, label = codex.Mapper(), codex.command(exe, ws, model, s.cli_session, url), {}, codex.LABEL
-    elif agent == "opencode":
-        argv, env = opencode.command(exe, ws, model, s.cli_session), opencode.env(url)
-        mapper, label = opencode.Mapper(), opencode.LABEL
-    else:
-        settings_file = WORK_ROOT / s.id / "gemini-settings.json"  # outside the problem folder the agent edits
-        settings_file.parent.mkdir(parents=True, exist_ok=True)  # a Workspace sandbox's session has no folder yet
-        argv, env = gemini.command(exe, model, not first), gemini.env(settings_file, url)
-        mapper, label = gemini.Mapper(), gemini.LABEL
-
-    async def stream():
-        try:
-            async for event in cli.run(argv, s.workspace, env, prompt, mapper, s.sink, [token], label):
-                yield event
-        finally:
-            s.cli_session = mapper.session or s.cli_session
-            mcp_server.revoke(token)
-
-    return stream()
+    return plugin.run(ctx, exe)
 
 
 def _short(data: dict) -> dict:

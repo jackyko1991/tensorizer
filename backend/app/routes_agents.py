@@ -1,7 +1,7 @@
 """HTTP routes for the AI Assistant's three modes.
 
 LOCAL  POST /api/agents/scan                 which agent CLIs are on this machine (only when the user asks)
-       POST /api/agents/chat                 one chat turn with any agent (Claude Code, Codex, OpenCode, Gemini, API)
+       POST /api/agents/chat                 one chat turn with any agent (Claude Code, Antigravity, Codex, etc.)
 CLOUD  POST /api/agents/connector            a connector token + MCP URL for the user's own cloud agent
        GET  /api/agents/connector/events     what that agent did, mirrored to the browser (polled)
        GET|POST|DELETE /mcp[/<token>]        Tensorizer's MCP server (Streamable HTTP; token in path, bearer or ?token=)
@@ -82,7 +82,7 @@ class ChatRequest(BaseModel):
     # {region, text}, screenshot (PNG base64), workspace {kind: source | notebook, mode, markdown, notebook_id,
     # notebook_title, cells [{id, type, source, output}], focused_cell}}
     context: dict | None = None
-    agent: str = "claude-code"  # claude-code | codex | opencode | gemini (LOCAL) or claude-api (API)
+    agent: str = "claude-code"  # any registered plugin id (LOCAL) or "claude-api" (API)
     provider: str = "anthropic"  # API: anthropic | openrouter
     # A Workspace problem (problem "workspace/<id>"): its sandbox, synced by the page just before (POST /api/ws/sync)
     sandbox: str | None = None

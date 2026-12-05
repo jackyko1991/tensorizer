@@ -25,7 +25,10 @@ mcp_tool_call {server, tool, arguments, result, error, status}; reasoning and ot
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
+from .base import CliAgentPlugin, CliSpec, TurnContext
 from .cli import RUN_TOOL, tool_input, tool_name
 
 LABEL = "Codex"
@@ -125,3 +128,23 @@ class Mapper:
                 }
             ]
         return []
+
+
+class CodexPlugin(CliAgentPlugin):
+    id = "codex"
+    label = "OpenAI Codex CLI"
+    commands = ("codex",)
+    docs = "https://github.com/openai/codex"
+    experimental = False
+    models = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna")
+
+    def check_login(self, exe: str | None) -> bool | None:
+        home = Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else Path.home() / ".codex"
+        return True if (home / "auth.json").is_file() or bool(os.environ.get("CODEX_API_KEY")) else None
+
+    def prepare_turn(self, ctx: TurnContext, exe: str, prompt: str, mcp_url: str) -> CliSpec:
+        argv = command(exe, str(ctx.session.workspace), ctx.model, ctx.session.cli_session, mcp_url)
+        return CliSpec(argv=argv, prompt=prompt, mapper=Mapper())
+
+
+PLUGIN = CodexPlugin()

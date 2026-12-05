@@ -1,9 +1,9 @@
 """Run a coding-agent CLI as a subprocess and turn its JSON-lines output into the panel's events.
 
-Shared by the Codex, OpenCode and Gemini adapters. The prompt goes in on stdin (all three read it there when it
-isn't a terminal), so no user text passes through a shell or a Windows .cmd shim's argument parsing. The process
-runs with cwd = the problem's workspace; events from Tensorizer's MCP tools (run_problem) arrive on `sink`
-while it runs and are interleaved with the CLI's own.
+Shared by the `CliAgentPlugin` adapters (Antigravity, Codex, OpenCode, and future CLI plugins). The prompt goes in
+on stdin, so no user text passes through a shell or a Windows .cmd shim's argument parsing. The process runs with
+cwd = the problem's workspace; events from Tensorizer's MCP tools (run_problem) arrive on `sink` while it runs and
+are interleaved with the CLI's own.
 """
 
 from __future__ import annotations
@@ -19,19 +19,27 @@ STDERR_TAIL = 2000
 TOOL_LABELS = {  # each CLI's tool names → the names the panel already labels
     "read": "Read",
     "read_file": "Read",
+    "view_file": "Read",
     "write": "Write",
     "write_file": "Write",
+    "write_to_file": "Write",
     "edit": "Edit",
+    "edit_file": "Edit",
     "replace": "Edit",
+    "replace_file_content": "Edit",
+    "multi_replace_file_content": "Edit",
     "patch": "Edit",
     "glob": "Glob",
+    "find_by_name": "Glob",
     "grep": "Grep",
     "grep_search": "Grep",
     "search_file_content": "Grep",
     "list": "List",
     "list_directory": "List",
+    "list_dir": "List",
     "bash": "Bash",
     "run_shell_command": "Bash",
+    "run_command": "Bash",
 }
 RUN_TOOL = "mcp__tensorizer__run_problem"
 
@@ -48,9 +56,22 @@ def tool_input(data: object) -> dict:
     if not isinstance(data, dict):
         return {}
     out = {k: (v[:300] + "…" if isinstance(v, str) and len(v) > 300 else v) for k, v in data.items()}
-    for key in ("filePath", "absolute_path", "path", "dir_path"):
+    for key in (
+        "filePath",
+        "absolute_path",
+        "path",
+        "dir_path",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchDirectory",
+    ):
         if "file_path" not in out and isinstance(out.get(key), str):
             out["file_path"] = out[key]
+    for key in ("Pattern", "Query"):
+        if "pattern" not in out and isinstance(out.get(key), str):
+            out["pattern"] = out[key]
     return out
 
 
